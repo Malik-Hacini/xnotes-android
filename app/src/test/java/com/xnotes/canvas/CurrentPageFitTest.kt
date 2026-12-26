@@ -94,7 +94,9 @@ class CurrentPageFitTest {
         s.assertFit(1)
         assertEquals(s.zoom, s.snapZoomToFit(s.zoom * 1.01), 1e-9)
         s.minZoom = fit * 1.2
-        s.clampScroll()
+        s.clampZoomToLimits()
+        assertFalse(s.fitWidthActive)
+        s.fitWidth()
         assertEquals(s.minZoom, s.zoom, 0.0)
         val x = s.scrollX
         s.scrollBy(40.0, 0.0)
