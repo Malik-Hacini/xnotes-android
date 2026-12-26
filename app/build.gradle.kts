@@ -75,6 +75,8 @@ android {
             versionNameSuffix = "-debug"
         }
         release {
+            applicationIdSuffix = ".fit"
+            versionNameSuffix = "-fit"
             if (hasReleaseSigning) signingConfig = signingConfigs.getByName("release")
             // R8 shrinks/optimises release builds (see proguard-rules.pro for the few keeps). R8
             // output is reproducible (pinned AGP fixes the R8 version + mapping); the one
