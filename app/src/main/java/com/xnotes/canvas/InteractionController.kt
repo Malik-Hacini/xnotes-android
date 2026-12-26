@@ -4390,8 +4390,10 @@ class InteractionController(
         }
         // Apply the remaining pan to the scroll; whatever the clamp rejects at the bottom feeds the elastic.
         val beforeY = state.scrollY
+        val beforeZoom = state.zoom
         state.scrollBy(dx, dy)
-        val leftoverY = dy - (state.scrollY - beforeY)
+        // Re-anchoring a width change is not a pull past the last page.
+        val leftoverY = if (state.zoom == beforeZoom) dy - (state.scrollY - beforeY) else 0.0
         // Only feed the elastic when the document's end is actually on screen. Inferring "at the end"
         // from a rejected downward scroll alone is unsafe: a transient bad scroll/layout state right
         // after a document opens can make the clamp fire while there is still document below the fold,
@@ -4818,7 +4820,12 @@ class InteractionController(
             state.clampScroll()
             // Only a pan-only (zoom-locked) pinch works the elastics. While the zoom is changing the
             // clamp rejects scroll for reasons that have nothing to do with reaching past the end.
-            if (state.zoomLocked) applyPinchElastic(targetX - state.scrollX, targetY - state.scrollY)
+            if (state.zoom != z) {
+                // A new page width changed the scale under the fingers. Rebase the gesture.
+                pinchInitZoom = state.zoom
+                pinchInitDist = dist
+                pinchAnchorContent = state.viewportToContent(mid)
+            } else if (state.zoomLocked) applyPinchElastic(targetX - state.scrollX, targetY - state.scrollY)
         }
         lastPan = mid
         onViewChanged() // live zoom %: refresh the toolbar each pinch frame, not just at the end

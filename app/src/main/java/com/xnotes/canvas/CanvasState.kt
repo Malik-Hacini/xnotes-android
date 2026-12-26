@@ -756,6 +756,10 @@ class CanvasState(
 
     var pageRects: List<Rect> = emptyList()
         private set
+    // Display rects already include PDF rotation, added room and paper margins.
+    private var mixedWidths = false
+    private var pageHint = 0
+
     var contentW: Double = 2 * MARGIN
         private set
     var contentH: Double = 2 * MARGIN
@@ -798,6 +802,9 @@ class CanvasState(
     }
 
     fun relayout() {
+        val wasMixed = mixedWidths
+        mixedWidths = false
+        pageHint = 0
         sharpGen++ // page layout / viewport size changed: the sharp viewport must re-render
         val pages = document.pages
         if (pages.isEmpty()) {
@@ -819,6 +826,7 @@ class CanvasState(
             val maxW = rowWidths.max()
             var y = vertMargin
             for ((ri, row) in rows.withIndex()) {
+                if (viewingMode == ViewingMode.SINGLE && rowWidths[ri] != maxW) mixedWidths = true
                 var x = sideMargin + (maxW - rowWidths[ri]) / 2.0
                 for (i in row) {
                     rects[i] = Rect(x, y + (rowHeights[ri] - displayH(pages[i])) / 2.0, displayW(pages[i]), displayH(pages[i]))
@@ -847,6 +855,7 @@ class CanvasState(
         indexOfPage.clear()
         for (i in pages.indices) indexOfPage[pages[i]] = i
         currentRow = currentRow.coerceIn(0, rows.lastIndex)
+        if (wasMixed && !mixedWidths && verticalScroll && fitWidthActive) reflowFitWidthForResize()
         clampScroll()
     }
 
@@ -944,15 +953,22 @@ class CanvasState(
     // At deep zoom a margin outgrows half the screen, so free movement keeps whichever reach is longer.
     fun minScrollX(): Double =
         if (freeVertical()) min(-insetLeft, sideMargin * zoom - clearCenter().x) else -insetLeft
-    fun minScrollY(): Double =
-        if (freeVertical()) min(-insetTop, vertMargin * zoom - clearCenter().y) else -insetTop
+    // A very short end page must still reach the reading line after zooming out.
+    // Otherwise the edge clamp would switch straight back to the neighbouring width.
+    fun minScrollY(): Double = when {
+        freeVertical() -> min(-insetTop, vertMargin * zoom - clearCenter().y)
+        mixedWidths && fitWidthActive -> min(-insetTop, pageRects.first().bottom * zoom - viewportH / 2.0 - 1)
+        else -> -insetTop
+    }
     fun maxScrollX(): Double {
         val edge = ceil(contentW * zoom - viewportW + insetRight)
         return if (freeVertical()) max(edge, (contentW - sideMargin) * zoom - clearCenter().x) else max(-insetLeft, edge)
     }
     fun maxScrollY(): Double {
         val edge = ceil(contentH * zoom - viewportH + insetBottom)
-        return if (freeVertical()) max(edge, (contentH - vertMargin) * zoom - clearCenter().y) else max(-insetTop, edge)
+        if (freeVertical()) return max(edge, (contentH - vertMargin) * zoom - clearCenter().y)
+        val limit = max(-insetTop, edge)
+        return if (mixedWidths && fitWidthActive) max(limit, pageRects.last().top * zoom - viewportH / 2.0 + 1) else limit
     }
 
     fun clampScroll() {
@@ -963,6 +979,18 @@ class CanvasState(
             scrollX = c.x
             scrollY = c.y
             return
+        }
+        if (mixedWidths && fitWidthActive && clearW > 0) {
+            // Keep the point under the reading line fixed across a width change. All
+            // rows share a horizontal centre, even when only one has extra paper.
+            val mid = viewportH / 2.0
+            val y = (scrollY + mid) / zoom
+            val i = pageAtY(y)
+            val width = pageRects[i].w + 2 * sideMargin
+            if (abs(width * zoom - clearW) > 1e-6 && refitPage(i)) scrollY = y * zoom - mid
+            if (!freeMovement && width * zoom <= clearW + 1e-6) {
+                scrollX = contentW * zoom / 2 - insetLeft - clearW / 2
+            }
         }
         scrollX = scrollX.coerceIn(minScrollX(), maxScrollX())
         scrollY = scrollY.coerceIn(minScrollY(), maxScrollY())
@@ -1066,6 +1094,23 @@ class CanvasState(
         return index to Pt(p.x.coerceIn(0.0, page.width), p.y.coerceIn(0.0, page.height))
     }
 
+    // Single-column bottoms are sorted. Two comparisons for ordinary motion,
+    // binary search for jumps. Spreads can have unequal heights and use the old scan.
+    private fun pageAtY(y: Double): Int {
+        val key = y - pageGap / 2
+        val i = pageHint
+        if ((i == 0 || pageRects[i - 1].bottom <= key) &&
+            (i == pageRects.lastIndex || pageRects[i].bottom > key)) return i
+        var lo = 0
+        var hi = pageRects.lastIndex
+        while (lo < hi) {
+            val mid = (lo + hi) ushr 1
+            if (pageRects[mid].bottom > key) hi = mid else lo = mid + 1
+        }
+        pageHint = lo
+        return lo
+    }
+
     /** The current page (spec 05 §4): contains the viewport vertical centre, biased by half a gap.
      *  Paginated mode reads it from [currentRow] instead (the page under the viewport centre). */
     fun currentPageIndex(): Int {
@@ -1078,6 +1123,7 @@ class CanvasState(
             return row.last
         }
         val centerY = viewportToContent(Pt(viewportW / 2.0, viewportH / 2.0)).y
+        if (viewingMode == ViewingMode.SINGLE) return pageAtY(centerY)
         for (i in pageRects.indices) {
             if (pageRects[i].bottom + pageGap / 2.0 > centerY) return i
         }
@@ -1117,6 +1163,7 @@ class CanvasState(
             clampScroll()
             return
         }
+        if (mixedWidths && fitWidthActive && clearW > 0) refitPage(i)
         // Navigate to the page's whole layout row, so a Double/Cover spread centres as one.
         val row = rowOf(i)
         val top = row.minOf { pageRects[it].top }
@@ -1251,6 +1298,17 @@ class CanvasState(
 
     // --- fit-to-width snapping (spec 05) ---
 
+    private fun refitPage(index: Int): Boolean {
+        val target = pageFit(index)
+        if (target == zoom) return false
+        zoom = target
+        invalidateCachesForZoom()
+        return true
+    }
+
+    private fun pageFit(index: Int): Double =
+        (clearW / (pageRects[index].w + 2 * sideMargin)).coerceIn(minZoom, maxZoom)
+
     /** The zoom at which the page column exactly fills the viewport width, or 0 if not measurable.
      *  Paginated mode fits the current row (the strip as a whole is never the fit target). */
     fun fitWidthZoom(): Double {
@@ -1261,6 +1319,7 @@ class CanvasState(
             val w = rowBounds(rows[currentRow.coerceIn(0, rows.lastIndex)]).w + 2 * sideMargin
             return if (w <= 0.0) 0.0 else (clearW / w).coerceIn(minZoom, maxZoom)
         }
+        if (mixedWidths) return pageFit(currentPageIndex())
         if (contentW <= 0.0) return 0.0
         return (clearW / contentW).coerceIn(minZoom, maxZoom)
     }
@@ -1355,7 +1414,7 @@ class CanvasState(
     fun resetViewToFitWidth() {
         if (contentW <= 0.0 || viewportW == 0) return
         currentRow = 0 // paginated fit-width targets the first row
-        zoom = fitWidthZoom()
+        zoom = if (mixedWidths) pageFit(0) else fitWidthZoom()
         fitWidthActive = true
         fitHeightActive = false
         invalidateCachesForZoom()
